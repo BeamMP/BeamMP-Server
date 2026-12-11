@@ -184,6 +184,15 @@ void TResourceManager::RefreshFiles() {
         }
     }
 
+    // Send mods in alphabetical order
+    std::sort(mMods.begin(), mMods.end(), [](const nlohmann::json& first, const nlohmann::json& second) {
+        auto firstStr = first["file_name"].get<std::string>();
+        auto secondStr = second["file_name"].get<std::string>();
+        std::transform(firstStr.begin(), firstStr.end(), firstStr.begin(), ::tolower);
+        std::transform(secondStr.begin(), secondStr.end(), secondStr.begin(), ::tolower);
+        return firstStr < secondStr;
+    });
+
     for (auto it = modsDB.begin(); it != modsDB.end();) {
         if (!it.value().contains("exists")) {
             it = modsDB.erase(it);
