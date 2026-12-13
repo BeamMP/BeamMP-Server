@@ -32,5 +32,9 @@ TVehicleData::~TVehicleData() {
 }
 
 std::string TVehicleData::DataAsPacket(const std::string& Role, const std::string& Name, const int ID) const {
-    return "Os:" + Role + ":" + Name + ":" + std::to_string(ID) + "-" + std::to_string(this->mID) + ":" + this->mData.dump();
+    return AsSpawnedPacket(Role, Name, ID).toLegacy();
 }
+
+BeamMP::VehicleSpawnedPacket TVehicleData::AsSpawnedPacket(const std::string& Role, const std::string& Name, const int ID) const {
+    return BeamMP::VehicleSpawnedPacket(Role, Name, { ID, this->mID }, this->mData.dump());
+}

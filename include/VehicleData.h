@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <BeamMP/Packets.h>
+
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -34,7 +36,9 @@ public:
     [[nodiscard]] int ID() const { return mID; }
 
     [[nodiscard]] nlohmann::json Data() const { return mData; }
+    // Legacy "Os:<roles>:<name>:<pid>-<vid>:<json>" text, as given to Lua.
     [[nodiscard]] std::string DataAsPacket(const std::string& Role, const std::string& Name, int ID) const;
+    [[nodiscard]] BeamMP::VehicleSpawnedPacket AsSpawnedPacket(const std::string& Role, const std::string& Name, int ID) const;
 
     void SetData(const nlohmann::json& Data) { mData = Data; }
 

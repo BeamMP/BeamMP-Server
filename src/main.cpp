@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+#include <BeamMP/Packet.h>
 #include "ArgsParser.h"
 #include "Client.h"
 #include "Common.h"
@@ -186,6 +187,8 @@ int BeamMPServerMain(MainArguments Arguments) {
     ResourceManager.RefreshFiles();
     TPPSMonitor PPSMonitor(Server);
     THeartbeatThread Heartbeat(ResourceManager, Server);
+    // make sure every MPNet packet type is linked in and registered
+    beammp_debugf("Registered {} network packet types", BeamMP::registerPackets());
     TNetwork Network(Server, PPSMonitor, ResourceManager);
 
     auto LuaEngine = std::make_shared<TLuaEngine>();

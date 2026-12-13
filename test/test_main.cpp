@@ -20,8 +20,10 @@
 #include <doctest/doctest.h>
 
 #include <Common.h>
+#include <BeamMP/Packet.h>
 
 int main(int argc, char** argv) {
+    BeamMP::registerPackets();
     doctest::Context context;
 
     // Application::InitializeConsole();

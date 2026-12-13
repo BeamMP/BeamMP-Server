@@ -32,13 +32,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <BeamMP/Packets.h>
+
 #include "LuaAPI.h"
 
 #undef GetObject // Fixes Windows
 
 #include "Json.h"
 
-static std::optional<std::pair<int, int>> GetPidVid(const std::string& str) {
+[[maybe_unused]] static std::optional<std::pair<int, int>> GetPidVid(const std::string& str) {
     auto IDSep = str.find('-');
     std::string pid = str.substr(0, IDSep);
     std::string vid = str.substr(IDSep + 1);
@@ -162,207 +164,162 @@ size_t TServer::ClientCount() const {
     return mClients.size();
 }
 
-void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uint8_t>&& Packet, TPPSMonitor& PPSMonitor, TNetwork& Network, bool udp) {
-    constexpr std::string_view ABG = "ABG:";
-    if (Packet.size() >= ABG.size() && std::equal(Packet.begin(), Packet.begin() + ABG.size(), ABG.begin(), ABG.end())) {
-        Packet.erase(Packet.begin(), Packet.begin() + ABG.size());
-        try {
-            Packet = DeComp(Packet);
-        } catch (const InvalidDataError& ) {
-            if (auto LockedClient = Client.lock()) {
-                beammp_errorf("Failed to decompress packet from client {}. The client sent invalid data and will now be disconnected.", LockedClient->GetID());
-                Network.ClientKick(*LockedClient, "Sent invalid compressed packet (this is likely a bug on your end)");
-            }
-            return;
-        } catch (const std::runtime_error& e) {
-            if (auto LockedClient = Client.lock()) {
-                beammp_errorf("Failed to decompress packet from client {}: {}. The server might be out of RAM! The client will now be disconnected.", LockedClient->GetID(), e.what());
-                Network.ClientKick(*LockedClient, "Decompression failed (likely a server-side problem)");
-            }
-            return;
-        }
-    }
-    if (Packet.empty()) {
-        return;
-    }
+// A vehicle packet is only accepted from the vehicle's owner. Mirrors the old
+// GetPidVid() checks: both IDs must be non-negative and the PID must be the
+// sender's own ID.
+static bool IsOwnVehicle(const TClient& c, const BeamMP::VehicleId& Id) {
+    return Id.pid >= 0 && Id.vid >= 0 && Id.pid == c.GetID();
+}
 
+static bool AnyResultNonZero(const std::vector<std::shared_ptr<TLuaResult>>& Futures) {
+    return std::any_of(Futures.begin(), Futures.end(),
+        [](const std::shared_ptr<TLuaResult>& Result) {
+            auto Snapshot = Result->GetDetachedSnapshot();
+            if (Snapshot.Error) {
+                return false;
+            }
+            const int* MaybeInt = std::get_if<int>(&Snapshot.Result.V);
+            if (MaybeInt == nullptr) {
+                return false;
+            }
+            return *MaybeInt != 0;
+        });
+}
+
+void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, const BeamMP::Packet& Packet, TPPSMonitor& PPSMonitor, TNetwork& Network, bool udp) {
     auto LockedClient = Client.lock();
     if (!LockedClient) {
         return;
     }
 
-    std::any Res;
-    char Code = Packet.at(0);
-
-    std::string StringPacket(reinterpret_cast<const char*>(Packet.data()), Packet.size());
-
-    // V to Y
-    if (Code <= 89 && Code >= 86) {
-        int PID = -1;
-        int VID = -1;
-
-        auto pidVidPart = StringPacket.substr(3);
-        auto MaybePidVid = GetPidVid(pidVidPart.substr(0, pidVidPart.find(':')));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
+    // packets that are only valid over TCP (legacy 'H', 'O', 'C', 'E', 't')
+    const auto RejectUDP = [&]() {
+        if (udp) {
+            beammp_debugf("Received {} packet over UDP from client '{}' ({}), ignoring it", Packet.name(), LockedClient->GetName(), LockedClient->GetID());
         }
+        return udp;
+    };
 
-        if (PID == -1 || VID == -1 || PID != LockedClient->GetID()) {
+    // legacy V, W, X, Y
+    if (const auto* State = dynamic_cast<const BeamMP::VehicleStatePacket*>(&Packet)) {
+        if (!IsOwnVehicle(*LockedClient, State->id())) {
             return;
         }
-
         PPSMonitor.IncrementInternalPPS();
-        Network.SendToAll(LockedClient.get(), Packet, false, false);
+        Network.SendToAll(LockedClient.get(), *State, false, false);
         return;
     }
-    switch (Code) {
-    case 't':
-        if (!udp && Packet.size() == 11) {
-            uint64_t Time = GetServerTimeMS();
 
-            std::vector<uint8_t> ServerTime(sizeof(uint64_t));
-            std::memcpy(ServerTime.data(), &Time, sizeof(uint64_t));
+    // legacy 'Zp'
+    if (const auto* Position = dynamic_cast<const BeamMP::VehiclePositionPacket*>(&Packet)) {
+        PPSMonitor.IncrementInternalPPS();
+        if (!IsOwnVehicle(*LockedClient, Position->id())) {
+            return;
+        }
+        Network.SendToAll(LockedClient.get(), *Position, false, false);
+        HandlePosition(*LockedClient, *Position);
+        return;
+    }
 
-            uint16_t selfPing = 0;
-            std::memcpy(&selfPing, &Packet[Packet.size() - 2], sizeof(uint16_t));
-
-            LockedClient->SetSelfPing(selfPing);
-
-            Packet.erase(Packet.end() - 2,Packet.end());
-            auto Data = Packet;
-
-            beammp_debugf("Sending server time {} to client  '{}' ({}), client time: {}", Time, LockedClient->GetName(), LockedClient->GetID(), reinterpret_cast<uint64_t>(Data.data()));
-
-            Data.insert(Data.end(), ServerTime.begin(), ServerTime.end());
-
-            if (!Network.Respond(*LockedClient, Data, true)) {
-                Network.DisconnectClient(*LockedClient, "Failed to send time");
-            }
+    // legacy 't'
+    if (const auto* TimeSync = dynamic_cast<const BeamMP::TimeSyncRequestPacket*>(&Packet)) {
+        if (udp) {
+            return;
+        }
+        const uint64_t Time = GetServerTimeMS();
+        LockedClient->SetSelfPing(TimeSync->selfPing());
+        beammp_debugf("Sending server time {} to client  '{}' ({}), client time: {}", Time, LockedClient->GetName(), LockedClient->GetID(), TimeSync->clientTime());
+        if (!Network.Respond(*LockedClient, BeamMP::TimeSyncResponsePacket(TimeSync->clientTime(), Time), true)) {
+            Network.DisconnectClient(*LockedClient, "Failed to send time");
         }
         return;
-    case 'H': // initial connection
-        if (udp) {
-            beammp_debugf("Received 'H' packet over UDP from client '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
+    }
+
+    // legacy 'H', initial connection
+    if (dynamic_cast<const BeamMP::ClientReadyPacket*>(&Packet)) {
+        if (RejectUDP()) {
             return;
         }
         if (!Network.SyncClient(Client)) {
             // TODO handle
         }
         return;
-    case 'p':
-        if (!Network.Respond(*LockedClient, StringToVector("p"), false)) {
+    }
+
+    // legacy 'p'
+    if (dynamic_cast<const BeamMP::PingPacket*>(&Packet)) {
+        if (!Network.Respond(*LockedClient, BeamMP::PingPacket(), false)) {
             // failed to send
             Network.DisconnectClient(*LockedClient, "Failed to send ping");
         } else {
             Network.UpdatePlayer(*LockedClient);
         }
         return;
-    case 'O':
-        if (udp) {
-            beammp_debugf("Received 'O' packet over UDP from client '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
+    }
+
+    // legacy 'C'
+    if (const auto* Chat = dynamic_cast<const BeamMP::ChatMessagePacket*>(&Packet)) {
+        if (RejectUDP()) {
             return;
         }
-        if (Packet.size() > 1000) {
-            beammp_debug(("Received data from: ") + LockedClient->GetName() + (" Size: ") + std::to_string(Packet.size()));
-        }
-        ParseVehicle(*LockedClient, StringPacket, Network);
-        return;
-    case 'C': {
-        if (udp) {
-            beammp_debugf("Received 'C' packet over UDP from client '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
-            return;
-        }
-        if (Packet.size() < 4 || std::find(Packet.begin() + 3, Packet.end(), ':') == Packet.end())
-            break;
-        const auto PacketAsString = std::string(reinterpret_cast<const char*>(Packet.data()), Packet.size());
-        std::string Message = "";
-        const auto ColonPos = PacketAsString.find(':', 3);
-        if (ColonPos != std::string::npos && ColonPos + 2 < PacketAsString.size()) {
-            Message = PacketAsString.substr(ColonPos + 2);
-        }
+        const std::string& Message = Chat->message();
         if (Message.empty()) {
             beammp_debugf("Empty chat message received from '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
             return;
         }
         if (Message.size() > 500) {
-           beammp_debugf("Chat message too long from '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
-           return;
+            beammp_debugf("Chat message too long from '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
+            return;
         }
         auto Futures = LuaAPI::MP::Engine->TriggerEvent("onChatMessage", "", LockedClient->GetID(), LockedClient->GetName(), Message);
         TLuaEngine::WaitForAll(Futures);
-        LogChatMessage(LockedClient->GetName(), LockedClient->GetID(), PacketAsString.substr(PacketAsString.find(':', 3) + 1));
-        bool Rejected = std::any_of(Futures.begin(), Futures.end(),
-            [](const std::shared_ptr<TLuaResult>& Elem) {
-                auto Snapshot = Elem->GetDetachedSnapshot();
-                if (Snapshot.Error) {
-                    return false;
-                }
-                const int* MaybeInt = std::get_if<int>(&Snapshot.Result.V);
-                if (MaybeInt == nullptr) {
-                    return false;
-                }
-                return bool(*MaybeInt);
-            });
+        // the old log line contained everything after "C:<name>:", i.e. a leading space
+        LogChatMessage(LockedClient->GetName(), LockedClient->GetID(), " " + Message);
+        bool Rejected = AnyResultNonZero(Futures);
         if (!Rejected) {
-            std::string SanitizedPacket = fmt::format("C:{}: {}", LockedClient->GetName(), Message);
-            Network.SendToAll(nullptr, StringToVector(SanitizedPacket), true, true);
+            Network.SendToAll(nullptr, BeamMP::ChatMessagePacket(LockedClient->GetName(), Message), true, true);
         }
         auto PostFutures = LuaAPI::MP::Engine->TriggerEvent("postChatMessage", "", !Rejected, LockedClient->GetID(), LockedClient->GetName(), Message);
         LuaAPI::MP::Engine->ReportErrors(PostFutures);
         return;
     }
-    case 'E':
-        if (udp) {
-            beammp_debugf("Received 'E' packet over UDP from client '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
+
+    // legacy 'E'
+    if (const auto* Event = dynamic_cast<const BeamMP::EventPacket*>(&Packet)) {
+        if (RejectUDP()) {
             return;
         }
-        HandleEvent(*LockedClient, StringPacket);
+        HandleEvent(*LockedClient, Event->eventName(), Event->data());
         return;
-    case 'N':
-        Network.SendToAll(LockedClient.get(), Packet, false, true);
+    }
+
+    // legacy 'N'
+    if (const auto* Nametag = dynamic_cast<const BeamMP::NametagPacket*>(&Packet)) {
+        Network.SendToAll(LockedClient.get(), *Nametag, false, true);
         return;
-    case 'Z': { // position packet
-        PPSMonitor.IncrementInternalPPS();
+    }
 
-        int PID = -1;
-        int VID = -1;
-
-        auto pidVidPart = StringPacket.substr(3);
-        auto MaybePidVid = GetPidVid(pidVidPart.substr(0, pidVidPart.find(':')));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
-        }
-
-        if (PID == -1 || VID == -1 || PID != LockedClient->GetID()) {
+    // legacy 'O'
+    if (IsVehicleLifecyclePacket(Packet)) {
+        if (RejectUDP()) {
             return;
         }
+        ParseVehicle(*LockedClient, Packet, Network);
+        return;
+    }
 
-        Network.SendToAll(LockedClient.get(), Packet, false, false);
-        HandlePosition(*LockedClient, StringPacket);
-        return;
-    }
-    default:
-        return;
-    }
+    beammp_tracef("Ignoring unexpected {} packet from client {}", Packet.name(), LockedClient->GetID());
 }
 
-void TServer::HandleEvent(TClient& c, const std::string& RawData) {
-    // E:Name:Data
-    // Data is allowed to have ':'
-    if (RawData.size() < 2) {
-        beammp_debugf("Client '{}' ({}) tried to send an empty event, ignoring", c.GetName(), c.GetID());
-        return;
-    }
-    auto NameDataSep = RawData.find(':', 2);
-    if (NameDataSep == std::string::npos) {
-        beammp_warn("received event in invalid format (missing ':'), got: '" + RawData + "'");
-    }
-    std::string Name = RawData.substr(2, NameDataSep - 2);
-    std::string Data = RawData.substr(NameDataSep + 1);
+bool TServer::IsVehicleLifecyclePacket(const BeamMP::Packet& Packet) {
+    const auto Code = Packet.code();
+    return Code >= BeamMP::VehicleSpawnRequestPacket::m_code && Code <= BeamMP::VehicleSwitchPacket::m_code;
+}
 
-    std::vector<std::string> exclude = {"onInit", "onFileChanged","onVehicleDeleted","onConsoleInput","onPlayerAuth","postPlayerAuth", "onPlayerDisconnect",
-    "onPlayerConnecting","onPlayerJoining","onPlayerJoin","onChatMessage","postChatMessage","onVehicleSpawn","postVehicleSpawn","onVehicleEdited", "postVehicleEdited",
-    "onVehicleReset","onVehiclePaintChanged","onShutdown"};
+void TServer::HandleEvent(TClient& c, const std::string& Name, const std::string& Data) {
+    static const std::vector<std::string> exclude = { "onInit", "onFileChanged", "onVehicleDeleted", "onConsoleInput", "onPlayerAuth", "postPlayerAuth", "onPlayerDisconnect",
+        "onPlayerConnecting", "onPlayerJoining", "onPlayerJoin", "onChatMessage", "postChatMessage", "onVehicleSpawn", "postVehicleSpawn", "onVehicleEdited", "postVehicleEdited",
+        "onVehicleReset", "onVehiclePaintChanged", "onShutdown" };
 
     if (std::ranges::find(exclude, Name) != exclude.end()) {
         beammp_debugf("Excluded event triggered by client '{}' ({}): '{}', ignoring.", c.GetName(), c.GetID(), Name);
@@ -393,197 +350,153 @@ bool TServer::ShouldSpawn(TClient& c, const std::string& CarJson, int ID) {
     }
 }
 
-void TServer::ParseVehicle(TClient& c, const std::string& Pckt, TNetwork& Network) {
-    if (Pckt.length() < 6)
-        return;
-    std::string Packet = Pckt;
-    char Code = Packet.at(1);
-    int PID = -1;
-    int VID = -1;
-    std::string Data = Packet.substr(3), pid, vid;
-    switch (Code) { // Spawned Destroyed Switched/Moved NotFound Reset
-    case 's':
-        beammp_tracef("got 'Os' packet: '{}' ({})", Packet, Packet.size());
-        if (Data.at(0) == '0') {
-            int CarID = c.GetOpenCarID();
-            beammp_debugf("'{}' created a car with ID {}", c.GetName(), CarID);
+void TServer::ParseVehicle(TClient& c, const BeamMP::Packet& Packet, TNetwork& Network) {
+    // Lua events receive exactly what they used to: the legacy packet text
+    // without its "Ox:" prefix.
+    const auto LuaBody = [](const BeamMP::Packet& P) { return P.toLegacy().substr(3); };
 
-            std::string CarJson = Packet.substr(5);
-            Packet = "Os:" + c.GetRoles() + ":" + c.GetName() + ":" + std::to_string(c.GetID()) + "-" + std::to_string(CarID) + ":" + CarJson;
-            auto Futures = LuaAPI::MP::Engine->TriggerEvent("onVehicleSpawn", "", c.GetID(), CarID, Packet.substr(3));
-            TLuaEngine::WaitForAll(Futures);
-            bool ShouldntSpawn = std::any_of(Futures.begin(), Futures.end(),
-                [](const std::shared_ptr<TLuaResult>& Result) {
-                    auto Snapshot = Result->GetDetachedSnapshot();
-                    if (Snapshot.Error) {
-                        return false;
-                    }
-                    const int* MaybeInt = std::get_if<int>(&Snapshot.Result.V);
-                    if (MaybeInt == nullptr) {
-                        return false;
-                    }
-                    return *MaybeInt != 0;
-                });
+    if (const auto* Spawn = dynamic_cast<const BeamMP::VehicleSpawnRequestPacket*>(&Packet)) {
+        beammp_tracef("got {}", PacketToString(Packet));
+        int CarID = c.GetOpenCarID();
+        beammp_debugf("'{}' created a car with ID {}", c.GetName(), CarID);
 
-            bool SpawnConfirmed = false;
-            auto CarJsonDoc = nlohmann::json::parse(CarJson, nullptr, false);
-            if (ShouldSpawn(c, CarJson, CarID) && !ShouldntSpawn && !CarJsonDoc.is_discarded()) {
-                c.AddNewCar(CarID, CarJsonDoc);
-                Network.SendToAll(nullptr, StringToVector(Packet), true, true);
-                SpawnConfirmed = true;
-            } else {
-                if (!Network.Respond(c, StringToVector(Packet), true)) {
-                    // TODO: handle
-                }
-                std::string Destroy = "Od:" + std::to_string(c.GetID()) + "-" + std::to_string(CarID);
-                LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleDeleted", "", c.GetID(), CarID));
-                if (!Network.Respond(c, StringToVector(Destroy), true)) {
-                    // TODO: handle
-                }
-                beammp_debugf("{} (force : car limit/lua) removed ID {}", c.GetName(), CarID);
-                SpawnConfirmed = false;
+        const std::string& CarJson = Spawn->json();
+        const BeamMP::VehicleSpawnedPacket Spawned(c.GetRoles(), c.GetName(), { c.GetID(), CarID }, CarJson);
+        auto Futures = LuaAPI::MP::Engine->TriggerEvent("onVehicleSpawn", "", c.GetID(), CarID, LuaBody(Spawned));
+        TLuaEngine::WaitForAll(Futures);
+        bool ShouldntSpawn = AnyResultNonZero(Futures);
+
+        bool SpawnConfirmed = false;
+        auto CarJsonDoc = nlohmann::json::parse(CarJson, nullptr, false);
+        if (ShouldSpawn(c, CarJson, CarID) && !ShouldntSpawn && !CarJsonDoc.is_discarded()) {
+            c.AddNewCar(CarID, CarJsonDoc);
+            Network.SendToAll(nullptr, Spawned, true, true);
+            SpawnConfirmed = true;
+        } else {
+            if (!Network.Respond(c, Spawned, true)) {
+                // TODO: handle
             }
-            auto PostFutures = LuaAPI::MP::Engine->TriggerEvent("postVehicleSpawn", "", SpawnConfirmed, c.GetID(), CarID, Packet.substr(3));
-            // the post event is not cancellable so we dont wait for it
-            LuaAPI::MP::Engine->ReportErrors(PostFutures);
-        }
-        return;
-    case 'c': {
-        beammp_trace(std::string(("got 'Oc' packet: '")) + Packet + ("' (") + std::to_string(Packet.size()) + (")"));
-        auto MaybePidVid = GetPidVid(Data.substr(0, Data.find(':', 1)));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
-        }
-        if (PID != -1 && VID != -1 && PID == c.GetID()) {
-            auto Futures = LuaAPI::MP::Engine->TriggerEvent("onVehicleEdited", "", c.GetID(), VID, Packet.substr(3));
-            TLuaEngine::WaitForAll(Futures);
-            bool ShouldntAllow = std::any_of(Futures.begin(), Futures.end(),
-                [](const std::shared_ptr<TLuaResult>& Result) {
-                    auto Snapshot = Result->GetDetachedSnapshot();
-                    if (Snapshot.Error) {
-                        return false;
-                    }
-                    const int* MaybeInt = std::get_if<int>(&Snapshot.Result.V);
-                    if (MaybeInt == nullptr) {
-                        return false;
-                    }
-                    return *MaybeInt != 0;
-                });
-
-            auto FoundPos = Packet.find('{');
-            FoundPos = FoundPos == std::string::npos ? 0 : FoundPos; // attempt at sanitizing this
-            bool Allowed = false;
-            if ((c.GetUnicycleID() != VID || IsUnicycle(c, Packet.substr(FoundPos)))
-                && !ShouldntAllow) {
-                Network.SendToAll(&c, StringToVector(Packet), false, true);
-                Apply(c, VID, Packet);
-                Allowed = true;
-            } else {
-                if (c.GetUnicycleID() == VID) {
-                    c.SetUnicycleID(-1);
-                }
-                std::string Destroy = "Od:" + std::to_string(c.GetID()) + "-" + std::to_string(VID);
-                Network.SendToAll(nullptr, StringToVector(Destroy), true, true);
-                LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleDeleted", "", c.GetID(), VID));
-                c.DeleteCar(VID);
-                Allowed = false;
+            LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleDeleted", "", c.GetID(), CarID));
+            if (!Network.Respond(c, BeamMP::VehicleDeletePacket({ c.GetID(), CarID }), true)) {
+                // TODO: handle
             }
-
-            auto PostFutures = LuaAPI::MP::Engine->TriggerEvent("postVehicleEdited", "", Allowed, c.GetID(), VID, Packet.substr(3));
-            // the post event is not cancellable so we dont wait for it
-            LuaAPI::MP::Engine->ReportErrors(PostFutures);
+            beammp_debugf("{} (force : car limit/lua) removed ID {}", c.GetName(), CarID);
+            SpawnConfirmed = false;
         }
+        auto PostFutures = LuaAPI::MP::Engine->TriggerEvent("postVehicleSpawn", "", SpawnConfirmed, c.GetID(), CarID, LuaBody(Spawned));
+        // the post event is not cancellable so we dont wait for it
+        LuaAPI::MP::Engine->ReportErrors(PostFutures);
         return;
     }
-    case 'd': {
-        beammp_trace(std::string(("got 'Od' packet: '")) + Packet + ("' (") + std::to_string(Packet.size()) + (")"));
-        auto MaybePidVid = GetPidVid(Data.substr(0, Data.find(':', 1)));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
+
+    if (const auto* Edit = dynamic_cast<const BeamMP::VehicleEditPacket*>(&Packet)) {
+        beammp_tracef("got {}", PacketToString(Packet));
+        if (!IsOwnVehicle(c, Edit->id())) {
+            return;
         }
-        if (PID != -1 && VID != -1 && PID == c.GetID()) {
+        const int VID = Edit->vid();
+        auto Futures = LuaAPI::MP::Engine->TriggerEvent("onVehicleEdited", "", c.GetID(), VID, LuaBody(*Edit));
+        TLuaEngine::WaitForAll(Futures);
+        bool ShouldntAllow = AnyResultNonZero(Futures);
+
+        auto FoundPos = Edit->data().find('{');
+        FoundPos = FoundPos == std::string::npos ? 0 : FoundPos; // attempt at sanitizing this
+        bool Allowed = false;
+        if ((c.GetUnicycleID() != VID || IsUnicycle(c, Edit->data().substr(FoundPos)))
+            && !ShouldntAllow) {
+            Network.SendToAll(&c, *Edit, false, true);
+            Apply(c, VID, Edit->data());
+            Allowed = true;
+        } else {
             if (c.GetUnicycleID() == VID) {
                 c.SetUnicycleID(-1);
             }
-            Network.SendToAll(nullptr, StringToVector(Packet), true, true);
-            // TODO: should this trigger on all vehicle deletions?
+            Network.SendToAll(nullptr, BeamMP::VehicleDeletePacket({ c.GetID(), VID }), true, true);
             LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleDeleted", "", c.GetID(), VID));
             c.DeleteCar(VID);
-            beammp_debug(c.GetName() + (" deleted car with ID ") + std::to_string(VID));
+            Allowed = false;
+        }
+
+        auto PostFutures = LuaAPI::MP::Engine->TriggerEvent("postVehicleEdited", "", Allowed, c.GetID(), VID, LuaBody(*Edit));
+        // the post event is not cancellable so we dont wait for it
+        LuaAPI::MP::Engine->ReportErrors(PostFutures);
+        return;
+    }
+
+    if (const auto* Delete = dynamic_cast<const BeamMP::VehicleDeletePacket*>(&Packet)) {
+        beammp_tracef("got {}", PacketToString(Packet));
+        if (!IsOwnVehicle(c, Delete->id())) {
+            return;
+        }
+        const int VID = Delete->vid();
+        if (c.GetUnicycleID() == VID) {
+            c.SetUnicycleID(-1);
+        }
+        Network.SendToAll(nullptr, *Delete, true, true);
+        // TODO: should this trigger on all vehicle deletions?
+        LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleDeleted", "", c.GetID(), VID));
+        c.DeleteCar(VID);
+        beammp_debug(c.GetName() + (" deleted car with ID ") + std::to_string(VID));
+        return;
+    }
+
+    if (const auto* Reset = dynamic_cast<const BeamMP::VehicleResetPacket*>(&Packet)) {
+        beammp_tracef("got {}", PacketToString(Packet));
+        if (!IsOwnVehicle(c, Reset->id())) {
+            return;
+        }
+        auto BracketPos = Reset->data().find('{');
+        if (BracketPos == std::string::npos) {
+            beammp_debugf("Invalid 'Or' packet body from client {}", c.GetID());
+            return;
+        }
+        LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleReset", "", c.GetID(), Reset->vid(), Reset->data().substr(BracketPos)));
+        Network.SendToAll(&c, *Reset, false, true);
+        return;
+    }
+
+    if (const auto* Beamstate = dynamic_cast<const BeamMP::VehicleBeamstatePacket*>(&Packet)) {
+        beammp_tracef("got {}", PacketToString(Packet));
+        if (IsOwnVehicle(c, Beamstate->id())) {
+            Network.SendToAll(&c, *Beamstate, false, true);
         }
         return;
     }
-    case 'r': {
-        beammp_trace(std::string(("got 'Or' packet: '")) + Packet + ("' (") + std::to_string(Packet.size()) + (")"));
-        auto MaybePidVid = GetPidVid(Data.substr(0, Data.find(':', 1)));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
-        }
 
-        if (PID != -1 && VID != -1 && PID == c.GetID()) {
-            auto BracketPos = Data.find('{');
-            if (BracketPos == std::string::npos) {
-                beammp_debugf("Invalid 'Or' packet body from client {}", c.GetID());
-                return;
+    if (const auto* Switch = dynamic_cast<const BeamMP::VehicleSwitchPacket*>(&Packet)) {
+        Network.SendToAll(&c, *Switch, false, true);
+        return;
+    }
+
+    if (const auto* Paint = dynamic_cast<const BeamMP::VehiclePaintPacket*>(&Packet)) {
+        beammp_tracef("got {}", PacketToString(Packet));
+        if (!IsOwnVehicle(c, Paint->id())) {
+            return;
+        }
+        const int VID = Paint->vid();
+        auto BracketPos = Paint->data().find('[');
+        if (BracketPos == std::string::npos) {
+            beammp_debugf("Invalid 'Op' packet body from client {}", c.GetID());
+            return;
+        }
+        const std::string Data = Paint->data().substr(BracketPos);
+
+        LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehiclePaintChanged", "", c.GetID(), VID, Data));
+        Network.SendToAll(&c, *Paint, false, true);
+
+        auto CarData = c.GetCarData(VID);
+        if (CarData == nlohmann::detail::value_t::null)
+            return;
+
+        if (CarData.contains("vcf") && CarData.at("vcf").is_object())
+            if (CarData.at("vcf").contains("paints") && CarData.at("vcf").at("paints").is_array()) {
+                CarData.at("vcf")["paints"] = nlohmann::json::parse(Data);
+                c.SetCarData(VID, CarData);
             }
-
-            Data = Data.substr(BracketPos);
-            LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleReset", "", c.GetID(), VID, Data));
-            Network.SendToAll(&c, StringToVector(Packet), false, true);
-        }
         return;
     }
-    case 't': {
-        beammp_trace(std::string(("got 'Ot' packet: '")) + Packet + ("' (") + std::to_string(Packet.size()) + (")"));
-        auto MaybePidVid = GetPidVid(Data.substr(0, Data.find(':', 1)));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
-        }
-        if (PID != -1 && VID != -1 && PID == c.GetID()) {
-            Network.SendToAll(&c, StringToVector(Packet), false, true);
-        }
-        return;
-    }
-    case 'm': {
-        Network.SendToAll(&c, StringToVector(Packet), false, true);
-        return;
-    }
-    case 'p': {
-        beammp_trace(std::string(("got 'Op' packet: '")) + Packet + ("' (") + std::to_string(Packet.size()) + (")"));
-        auto MaybePidVid = GetPidVid(Data.substr(0, Data.find(':', 1)));
-        if (MaybePidVid) {
-            std::tie(PID, VID) = MaybePidVid.value();
-        }
 
-        if (PID != -1 && VID != -1 && PID == c.GetID()) {
-            auto BracketPos = Data.find('[');
-            if (BracketPos == std::string::npos) {
-                beammp_debugf("Invalid 'Op' packet body from client {}", c.GetID());
-                return;
-            }
-
-            Data = Data.substr(BracketPos);
-
-            LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehiclePaintChanged", "", c.GetID(), VID, Data));
-            Network.SendToAll(&c, StringToVector(Packet), false, true);
-
-            auto CarData = c.GetCarData(VID);
-            if (CarData == nlohmann::detail::value_t::null)
-                return;
-
-            if (CarData.contains("vcf") && CarData.at("vcf").is_object())
-                if (CarData.at("vcf").contains("paints") && CarData.at("vcf").at("paints").is_array()) {
-                    CarData.at("vcf")["paints"] = nlohmann::json::parse(Data);
-                    c.SetCarData(VID, CarData);
-                }
-
-        }
-        return;
-    }
-    default:
-        beammp_trace(std::string(("possibly not implemented: '") + Packet + ("' (") + std::to_string(Packet.size()) + (")")));
-        return;
-    }
+    beammp_tracef("possibly not implemented: {}", PacketToString(Packet));
 }
 
 void TServer::Apply(TClient& c, int VID, const std::string& pckt) {
@@ -616,63 +529,11 @@ void TServer::InsertClient(const std::shared_ptr<TClient>& NewClient) {
     (void)mClients.insert(NewClient);
 }
 
-struct PidVidData {
-    int PID;
-    int VID;
-    std::string Data;
-};
-
-static std::optional<PidVidData> ParsePositionPacket(const std::string& Packet) {
-    if (Packet.size() < 3) {
-        // invalid packet
-        return std::nullopt;
+void TServer::HandlePosition(TClient& c, const BeamMP::VehiclePositionPacket& Packet) {
+    // the stored position starts at the JSON object, as before
+    const auto DataBeginPos = Packet.data().find('{');
+    if (DataBeginPos == std::string::npos) {
+        return;
     }
-    // Zp:PID-VID:DATA
-    std::string withoutCode = Packet.substr(3);
-
-    // parse veh ID
-    if (auto DataBeginPos = withoutCode.find('{'); DataBeginPos != std::string::npos && DataBeginPos != 0) {
-        // separator is :{, so position of { minus one
-        auto PidVidOnly = withoutCode.substr(0, DataBeginPos - 1);
-        auto MaybePidVid = GetPidVid(PidVidOnly);
-        if (MaybePidVid) {
-            int PID = -1;
-            int VID = -1;
-            // FIXME: check that the VID and PID are valid, so that we don't waste memory
-            std::tie(PID, VID) = MaybePidVid.value();
-
-            std::string Data = withoutCode.substr(DataBeginPos);
-            return PidVidData {
-                .PID = PID,
-                .VID = VID,
-                .Data = Data,
-            };
-        } else {
-            // invalid packet
-            return std::nullopt;
-        }
-    }
-    // invalid packet
-    return std::nullopt;
-}
-
-TEST_CASE("ParsePositionPacket") {
-    const auto TestData = R"({"tim":10.428000331623,"vel":[-2.4171722121385e-05,-9.7184734153252e-06,-7.6420763232237e-06],"rot":[-0.0001296154171915,0.0031575385950029,0.98994906610295,0.14138903660382],"rvel":[5.3640324636461e-05,-9.9824529946024e-05,5.1664064641372e-05],"pos":[-0.27281248907838,-0.20515357944633,0.49695488960431],"ping":0.032999999821186})";
-    SUBCASE("All the pids and vids") {
-        for (int pid = 0; pid < 100; ++pid) {
-            for (int vid = 0; vid < 100; ++vid) {
-                std::optional<PidVidData> MaybeRes = ParsePositionPacket(fmt::format("Zp:{}-{}:{}", pid, vid, TestData));
-                CHECK(MaybeRes.has_value());
-                CHECK_EQ(MaybeRes.value().PID, pid);
-                CHECK_EQ(MaybeRes.value().VID, vid);
-                CHECK_EQ(MaybeRes.value().Data, TestData);
-            }
-        }
-    }
-}
-
-void TServer::HandlePosition(TClient& c, const std::string& Packet) {
-    if (auto Parsed = ParsePositionPacket(Packet); Parsed.has_value()) {
-        c.SetCarPosition(Parsed.value().VID, Parsed.value().Data);
-    }
+    c.SetCarPosition(Packet.vid(), Packet.data().substr(DataBeginPos));
 }

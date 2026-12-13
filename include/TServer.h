@@ -33,6 +33,11 @@ class TClient;
 class TNetwork;
 class TPPSMonitor;
 
+namespace BeamMP {
+class Packet;
+class VehiclePositionPacket;
+}
+
 class TServer final {
 public:
     using TClientSet = std::unordered_set<std::shared_ptr<TClient>>;
@@ -45,8 +50,8 @@ public:
     void ForEachClient(const std::function<bool(std::weak_ptr<TClient>)>& Fn);
     size_t ClientCount() const;
 
-    void GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uint8_t>&& Packet, TPPSMonitor& PPSMonitor, TNetwork& Network, bool udp);
-    static void HandleEvent(TClient& c, const std::string& Data);
+    void GlobalParser(const std::weak_ptr<TClient>& Client, const BeamMP::Packet& Packet, TPPSMonitor& PPSMonitor, TNetwork& Network, bool udp);
+    static void HandleEvent(TClient& c, const std::string& Name, const std::string& Data);
     RWMutex& GetClientMutex() const { return mClientsMutex; }
 
     const TScopedTimer UptimeTimer;
@@ -60,11 +65,12 @@ private:
     TIoPollThread mIoCtxPoller;
     TClientSet mClients;
     mutable RWMutex mClientsMutex;
-    static void ParseVehicle(TClient& c, const std::string& Pckt, TNetwork& Network);
+    static bool IsVehicleLifecyclePacket(const BeamMP::Packet& Packet);
+    static void ParseVehicle(TClient& c, const BeamMP::Packet& Packet, TNetwork& Network);
     static bool ShouldSpawn(TClient& c, const std::string& CarJson, int ID);
     static bool IsUnicycle(TClient& c, const std::string& CarJson);
     static void Apply(TClient& c, int VID, const std::string& pckt);
-    void HandlePosition(TClient& c, const std::string& Packet);
+    void HandlePosition(TClient& c, const BeamMP::VehiclePositionPacket& Packet);
 };
 
 struct BufferView {

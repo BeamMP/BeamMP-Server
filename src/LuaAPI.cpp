@@ -17,6 +17,8 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "LuaAPI.h"
+
+#include <BeamMP/Packets.h>
 #include "Client.h"
 #include "Common.h"
 #include "CustomAssert.h"
@@ -137,9 +139,9 @@ TEST_CASE("LuaAPI::MP::GetServerVersion") {
 }
 
 static inline std::pair<bool, std::string> InternalTriggerClientEvent(int PlayerID, const std::string& EventName, const std::string& Data) {
-    std::string Packet = "E:" + EventName + ":" + Data;
+    const BeamMP::EventPacket Packet(EventName, Data);
     if (PlayerID == -1) {
-        LuaAPI::MP::Engine->Network().SendToAll(nullptr, StringToVector(Packet), true, true);
+        LuaAPI::MP::Engine->Network().SendToAll(nullptr, Packet, true, true);
         return { true, "" };
     } else {
         auto MaybeClient = GetClient(LuaAPI::MP::Engine->Server(), PlayerID);
@@ -149,7 +151,7 @@ static inline std::pair<bool, std::string> InternalTriggerClientEvent(int Player
                     return { false, "Player hasn't joined yet" };
                 }
 
-                if (!LuaAPI::MP::Engine->Network().Respond(*c, StringToVector(Packet), true)) {
+                if (!LuaAPI::MP::Engine->Network().Respond(*c, Packet, true)) {
                     beammp_lua_errorf("Respond failed, dropping client {}", PlayerID);
                     LuaAPI::MP::Engine->Network().ClientKick(*c, "Disconnected after failing to receive packets");
                     return { false, "Respond failed, dropping client" };
@@ -183,12 +185,12 @@ std::pair<bool, std::string> LuaAPI::MP::DropPlayer(int ID, std::optional<std::s
 
 std::pair<bool, std::string> LuaAPI::MP::SendChatMessage(int ID, const std::string& Message, const bool& LogChat) {
     std::pair<bool, std::string> Result;
-    std::string Packet = "C:Server: " + Message;
+    const BeamMP::ChatMessagePacket Packet("Server", Message);
     if (ID == -1) {
         if (LogChat) {
             LogChatMessage("<Server> (to everyone) ", -1, Message);
         }
-        Engine->Network().SendToAll(nullptr, StringToVector(Packet), true, true);
+        Engine->Network().SendToAll(nullptr, Packet, true, true);
         Result.first = true;
     } else {
         auto MaybeClient = GetClient(Engine->Server(), ID);
@@ -202,7 +204,7 @@ std::pair<bool, std::string> LuaAPI::MP::SendChatMessage(int ID, const std::stri
                 if (LogChat) {
                     LogChatMessage("<Server> (to \"" + c->GetName() + "\")", -1, Message);
                 }
-                if (!Engine->Network().Respond(*c, StringToVector(Packet), true)) {
+                if (!Engine->Network().Respond(*c, Packet, true)) {
                     beammp_errorf("Failed to send chat message back to sender (id {}) - did the sender disconnect?", ID);
                     // TODO: should we return an error here?
                 }
@@ -224,9 +226,9 @@ std::pair<bool, std::string> LuaAPI::MP::SendChatMessage(int ID, const std::stri
 
 std::pair<bool, std::string> LuaAPI::MP::SendNotification(int ID, const std::string& Message, const std::string& Icon, const std::string& Category) {
     std::pair<bool, std::string> Result;
-    std::string Packet = "n" + Category + ":" + Icon + ":" + Message;
+    const BeamMP::NotificationPacket Packet(Category, Icon, Message);
     if (ID == -1) {
-        Engine->Network().SendToAll(nullptr, StringToVector(Packet), true, true);
+        Engine->Network().SendToAll(nullptr, Packet, true, true);
         Result.first = true;
     } else {
         auto MaybeClient = GetClient(Engine->Server(), ID);
@@ -237,7 +239,7 @@ std::pair<bool, std::string> LuaAPI::MP::SendNotification(int ID, const std::str
                     Result.second = "Player is not synced yet";
                     return Result;
                 }
-                if (!Engine->Network().Respond(*c, StringToVector(Packet), true)) {
+                if (!Engine->Network().Respond(*c, Packet, true)) {
                     beammp_errorf("Failed to send notification to player (id {}) - did the player disconnect?", ID);
                     Result.first = false;
                     Result.second = "Failed to send packet";
@@ -271,9 +273,9 @@ std::pair<bool, std::string> LuaAPI::MP::ConfirmationDialog(int ID, const std::s
         { "reportToExtensions", reportToExtensions }
     };
 
-    std::string Packet = "D" + PacketBody.dump();
+    const BeamMP::DialogPacket Packet(PacketBody.dump());
     if (ID == -1) {
-        Engine->Network().SendToAll(nullptr, StringToVector(Packet), true, true);
+        Engine->Network().SendToAll(nullptr, Packet, true, true);
         Result.first = true;
     } else {
         auto MaybeClient = GetClient(Engine->Server(), ID);
@@ -284,7 +286,7 @@ std::pair<bool, std::string> LuaAPI::MP::ConfirmationDialog(int ID, const std::s
                     Result.second = "Player is not synced yet";
                     return Result;
                 }
-                if (!Engine->Network().Respond(*c, StringToVector(Packet), true)) {
+                if (!Engine->Network().Respond(*c, Packet, true)) {
                     beammp_errorf("Failed to send confirmation dialog to player (id {}) - did the player disconnect?", ID);
                     Result.first = false;
                     Result.second = "Failed to send packet";
@@ -311,9 +313,9 @@ std::pair<bool, std::string> LuaAPI::MP::RemoveVehicle(int PID, int VID) {
     if (MaybeClient) {
         if (auto c = MaybeClient.value().lock()) {
             if (c->GetCarData(VID) != nlohmann::detail::value_t::null) {
-                std::string Destroy = "Od:" + std::to_string(PID) + "-" + std::to_string(VID);
+                const BeamMP::VehicleDeletePacket Destroy({ PID, VID });
                 LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onVehicleDeleted", "", PID, VID));
-                Engine->Network().SendToAll(nullptr, StringToVector(Destroy), true, true);
+                Engine->Network().SendToAll(nullptr, Destroy, true, true);
                 c->DeleteCar(VID);
                 Result.first = true;
             } else {

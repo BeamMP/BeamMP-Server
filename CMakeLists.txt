@@ -166,6 +166,20 @@ include(cmake/CompilerWarnings.cmake)
 # linux/mac/etc should simply ignore this by default.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# MPNet packet protocol (BeamMP packet catalogue + game-agnostic packet core).
+# Fetched from GitHub by default. To develop against a local checkout, configure
+# with -DFETCHCONTENT_SOURCE_DIR_MPPROTOCOL=<path to protocol-prototype>.
+# Declared after CMAKE_MSVC_RUNTIME_LIBRARY so the library uses the same
+# (static) runtime as the server.
+include(FetchContent)
+FetchContent_Declare(
+    mpprotocol
+    GIT_REPOSITORY https://github.com/BeamMP/protocol-prototype.git
+    GIT_TAG beammp-integration
+)
+FetchContent_MakeAvailable(mpprotocol)
+list(APPEND PRJ_LIBRARIES BeamMP::Protocol)
+
 set(PRJ_DEFINITIONS ${PRJ_DEFINITIONS}
     PRJ_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     PRJ_VERSION_MINOR=${PROJECT_VERSION_MINOR}
