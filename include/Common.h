@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <BeamMP/Version.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -74,7 +75,11 @@ public:
     static TConsole& Console() { return mConsole; }
     static std::string ServerVersionString();
     static const Version& ServerVersion() { return mVersion; }
-    static Version ClientMinimumVersion() { return Version { 3, 0, 0 }; }
+    // The packet protocol this server speaks. Launchers must use a compatible one
+    // (see BeamMP::isCompatible); it is published as "clientversion" in the heartbeat.
+    static BeamMP::ProtocolVersion NetworkProtocolVersion() { return BeamMP::kProtocolVersion; }
+    // The game this server runs, published as "game" in the heartbeat.
+    static std::string GameName() { return "beammp"; }
     static std::string PPS() { return mPPS; }
     static void SetPPS(const std::string& NewPPS) { mPPS = NewPPS; }
 

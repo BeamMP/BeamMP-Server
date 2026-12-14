@@ -146,7 +146,9 @@ std::string THeartbeatThread::GenerateCall() {
         { "map", Application::Settings.getAsString(Settings::Key::General_Map) },
         { "private", Application::Settings.getAsBool(Settings::Key::General_Private) ? "true" : "false" },
         { "version", Application::ServerVersionString() },
-        { "clientversion", Application::ClientMinimumVersion().AsString() },
+        // the network protocol version, in the major.minor.patch form server lists already parse
+        { "clientversion", BeamMP::toString(Application::NetworkProtocolVersion()) + ".0" },
+        { "game", Application::GameName() },
         { "name", Application::Settings.getAsString(Settings::Key::General_Name) },
         { "tags", Application::Settings.getAsString(Settings::Key::General_Tags) },
         { "guests", Application::Settings.getAsBool(Settings::Key::General_AllowGuests) ? "true" : "false" },

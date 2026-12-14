@@ -511,15 +511,19 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
 
     const auto VersionPacket = DecodePacket(Data);
     const auto* ClientVersionPacket = dynamic_cast<const BeamMP::ClientVersionPacket*>(VersionPacket.get());
-    // the legacy check required at least two version characters ("VC" + 2)
-    if (ClientVersionPacket && ClientVersionPacket->text().size() > 1) {
-        const std::string& ClientVersionStr = ClientVersionPacket->text();
-        Version ClientVersion = Application::VersionStrToInts(ClientVersionStr + ".0");
-        Version MinClientVersion = Application::ClientMinimumVersion();
-        if (Application::IsOutdated(ClientVersion, MinClientVersion)) {
-            beammp_errorf("Client tried to connect with version '{}', but only versions >= {} are allowed",
-                ClientVersion.AsString(), MinClientVersion.AsString());
-            ClientKick(*Client, fmt::format("Outdated version, launcher version >={} required to join!", MinClientVersion.AsString()));
+    // the launcher sends the network protocol version it speaks
+    const auto ClientProtocol = ClientVersionPacket ? BeamMP::parseProtocolVersion(ClientVersionPacket->text()) : std::nullopt;
+    if (ClientProtocol) {
+        const auto ServerProtocol = Application::NetworkProtocolVersion();
+        if (!BeamMP::isCompatible(ServerProtocol, *ClientProtocol)) {
+            const auto Server = BeamMP::toString(ServerProtocol);
+            const auto Theirs = BeamMP::toString(*ClientProtocol);
+            beammp_errorf("Client uses network protocol {}, which is incompatible with this server's protocol {}", Theirs, Server);
+            if (ClientProtocol->major > ServerProtocol.major) {
+                ClientKick(*Client, fmt::format("This server is outdated: it uses network protocol {}, your launcher uses {}.", Server, Theirs));
+            } else {
+                ClientKick(*Client, fmt::format("Outdated launcher: this server requires network protocol {} (your launcher uses {}). Please update your BeamMP launcher.", Server, Theirs));
+            }
             return nullptr;
         }
     } else {
